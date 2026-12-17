@@ -8,6 +8,7 @@ import os
 import queue
 import sys
 import tempfile
+import time
 import tkinter as tk
 import unittest
 
@@ -56,6 +57,15 @@ class Hooks(unittest.TestCase):
         for msg in (MOVE, LDOWN, LUP):
             self.assertEqual(self.mouse(msg), 1)
             self.assertNotEqual(self.mouse(msg, injected=True), 1)
+
+    def test_hooks_are_replaced_regularly_and_removed_at_the_end(self):
+        self.m.REHOOK_MS = 100
+        self.m.start()
+        time.sleep(0.8)
+        self.m.stop()
+        self.m.join(timeout=2)
+        self.assertFalse(self.m.is_alive())
+        self.assertGreaterEqual(self.m.rehooked, 3)
 
     def test_detection_switches_still_apply(self):
         self.m.report_mouse = self.m.cfg["keyboard_enabled"] = False

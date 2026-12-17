@@ -71,6 +71,7 @@ STRINGS = {
         "sec_remote": "Remote use", "remote": "Keep remote control working while locked",
         "remote_hint": "This screen shows the lock and ignores its own keyboard and mouse. Moonlight and other "
                        "remote apps see the normal desktop, with a small Locked label that has an Unlock button.",
+        "owner_remote": "Owner: type the password, then press Enter",
         "badge": "Screen locked", "badge_unlock": "Unlock",
         "remote_fail": "Windows could not hide the lock screen from remote capture, so remote mode was not started.",
         "remote_twice": "The lock screen is already running.",
@@ -130,6 +131,7 @@ STRINGS = {
         "sec_remote": "远程使用", "remote": "锁屏时仍可远程操作",
         "remote_hint": "本机只显示锁屏，键盘和鼠标无效；Moonlight 等远程软件看到的是正常桌面。"
                        "上方会有一个“已锁屏”小标签，点上面的“解锁”就能解除。",
+        "owner_remote": "所有者：直接输入密码，按 Enter 解锁",
         "badge": "本机已锁屏", "badge_unlock": "解锁",
         "remote_fail": "Windows 无法对远程画面隐藏锁屏，所以没有启动远程模式。",
         "remote_twice": "锁屏已经在运行。",
@@ -651,21 +653,41 @@ class RemoteInputMonitor(InputMonitor):
     LLKHF_INJECTED, LLMHF_INJECTED = 0x10, 0x01
     VK_BACK, VK_RETURN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_CAPITAL, VK_F12 = 0x08, 0x0D, 0x10, 0x11, 0x12, 0x14, 0x7B
     SHIFTS = (0x10, 0xA0, 0xA1)
+    REHOOK_MS, WM_TIMER = 5000, 0x0113
     BUTTON_UPS = {0x0202: 0x01, 0x0205: 0x02, 0x0208: 0x04}  # WM_xBUTTONUP -> VK of that button
 
     def __init__(self, cfg, events):
         super().__init__(cfg, events)
         self.report_mouse = cfg["mouse_enabled"]
+        self.rehooked = 0
         self.shift = False
         self.caps = bool(_user32.GetKeyState(self.VK_CAPITAL) & 1)
         # keys and buttons already down when the lock starts: their release must still reach Windows,
         # or it would think they are held for the whole session
         self.held = {vk for vk in range(1, 255) if _user32.GetAsyncKeyState(vk) & 0x8000}
 
+    def _install(self):
+        hmod = ctypes.windll.kernel32.GetModuleHandleW(None)
+        return [_user32.SetWindowsHookExW(self.WH_KEYBOARD_LL, self._kb_proc, hmod, 0),
+                _user32.SetWindowsHookExW(self.WH_MOUSE_LL, self._ms_proc, hmod, 0)]
+
     def run(self):
-        self.report_mouse = self.cfg["mouse_enabled"]
-        self.cfg = dict(self.cfg, block_shortcuts=True, mouse_enabled=True)  # blocking needs both hooks
-        super().run()
+        # Windows silently drops a low-level hook that once answered too slowly. That would unblock this PC and
+        # also stop the password from being typed, so the hooks are replaced every few seconds.
+        self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        hooks = self._install()
+        _user32.SetTimer(None, 0, self.REHOOK_MS, None)
+        msg = wt.MSG()
+        while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == self.WM_TIMER:
+                old, hooks = hooks, self._install()
+                self.rehooked += 1
+                for h in old:
+                    if h:
+                        _user32.UnhookWindowsHookEx(h)
+        for h in hooks:
+            if h:
+                _user32.UnhookWindowsHookEx(h)
 
     def _char(self, vk, scan):
         state = bytearray(256)
@@ -1404,7 +1426,7 @@ class LockScreen:
 
         # bottom row: owner sign-in on the left, date and time on the right
         base = oy + ph - sz(64)
-        label = c.create_text(ox + sz(60), base, text=T("owner"), fill=DIM, anchor="w",
+        label = c.create_text(ox + sz(60), base, text=T("owner_remote" if self.remote else "owner"), fill=DIM, anchor="w",
                               font=font(TEXT_FONT, 16))
         self.pwd_var = tk.StringVar()
         self.entry = tk.Entry(w, textvariable=self.pwd_var, show=PWD_CHAR, width=18,
