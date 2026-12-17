@@ -57,6 +57,15 @@ class Hooks(unittest.TestCase):
             self.assertEqual(self.mouse(msg), 1)
             self.assertNotEqual(self.mouse(msg, injected=True), 1)
 
+    def test_detection_switches_still_apply(self):
+        self.m.report_mouse = self.m.cfg["keyboard_enabled"] = False
+        self.assertEqual(self.mouse(MOVE), 1)  # still blocked, just not reported
+        self.assertEqual(self.key(0x41), 1)
+        kinds = set()
+        while not self.q.empty():
+            kinds.add(self.q.get()[0])
+        self.assertEqual(kinds, {"pwd"})
+
     def test_release_of_what_was_held_at_the_start_passes_once(self):
         self.m.held = {0x0D, 0x01}
         self.assertNotEqual(self.key(0x0D, UP), 1)
@@ -111,9 +120,9 @@ class RealScreen(unittest.TestCase):
 
         navy = tuple(int(ls.BG[i:i + 2], 16) for i in (1, 3, 5))
         im = seen["during"].convert("RGB").resize((200, 125))
-        share = sum(p == navy for p in im.getdata()) / 25000
+        share = sum(n for n, p in im.getcolors(25000) if p == navy) / 25000
         diff = ImageChops.difference(seen["before"].convert("L"), seen["during"].convert("L")).resize((200, 125))
-        changed = sum(p > 24 for p in diff.getdata()) / 25000
+        changed = sum(diff.histogram()[25:]) / 25000
         print(f"\nlock colour in capture: {share:.1%}, capture changed: {changed:.1%}, affinity {seen['affinity']:#x}")
         self.assertTrue(seen["visible"])
         self.assertEqual(seen["affinity"], 0x11)

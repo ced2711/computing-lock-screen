@@ -653,6 +653,7 @@ class RemoteInputMonitor(InputMonitor):
 
     def __init__(self, cfg, events):
         super().__init__(cfg, events)
+        self.report_mouse = cfg["mouse_enabled"]
         self.shift = False
         self.caps = bool(_user32.GetKeyState(self.VK_CAPITAL) & 1)
         # keys and buttons already down when the lock starts: their release must still reach Windows,
@@ -660,7 +661,8 @@ class RemoteInputMonitor(InputMonitor):
         self.held = {vk for vk in range(1, 255) if _user32.GetAsyncKeyState(vk) & 0x8000}
 
     def run(self):
-        self.cfg = dict(self.cfg, block_shortcuts=True, mouse_enabled=True)  # both hooks are needed
+        self.report_mouse = self.cfg["mouse_enabled"]
+        self.cfg = dict(self.cfg, block_shortcuts=True, mouse_enabled=True)  # blocking needs both hooks
         super().run()
 
     def _char(self, vk, scan):
@@ -711,8 +713,13 @@ class RemoteInputMonitor(InputMonitor):
         if button in self.held:
             self.held.discard(button)
             return _user32.CallNextHookEx(None, code, wparam, lparam)
-        self._mouse_event("moved" if wparam == self.WM_MOUSEMOVE
-                          else "scrolled" if wparam == self.WM_MOUSEWHEEL else "clicked")
+        if self.report_mouse:
+            if wparam == self.WM_MOUSEMOVE:
+                self._mouse_event("moved")
+            elif wparam in self.CLICKS:
+                self._mouse_event("clicked")
+            elif wparam == self.WM_MOUSEWHEEL:
+                self._mouse_event("scrolled")
         return 1
 
 
