@@ -70,7 +70,8 @@ STRINGS = {
                    "lock window has focus. Log in with an X11 session for full protection.",
         "sec_remote": "Remote use", "remote": "Keep remote control working while locked",
         "remote_hint": "This screen shows the lock and ignores its own keyboard and mouse. Moonlight and other "
-                       "remote apps see the normal desktop. Ctrl+Alt+F12 from the remote side unlocks.",
+                       "remote apps see the normal desktop, with a small Locked label that has an Unlock button.",
+        "badge": "Screen locked", "badge_unlock": "Unlock",
         "remote_fail": "Windows could not hide the lock screen from remote capture, so remote mode was not started.",
         "remote_twice": "The lock screen is already running.",
         "remote_on": "Remote mode: local keyboard and mouse are off", "remote_unlock": "Unlocked from the remote side",
@@ -128,7 +129,8 @@ STRINGS = {
                    "需要完整保护请用 X11 会话登录。",
         "sec_remote": "远程使用", "remote": "锁屏时仍可远程操作",
         "remote_hint": "本机只显示锁屏，键盘和鼠标无效；Moonlight 等远程软件看到的是正常桌面。"
-                       "在远程那边按 Ctrl+Alt+F12 可以解锁。",
+                       "上方会有一个“已锁屏”小标签，点上面的“解锁”就能解除。",
+        "badge": "本机已锁屏", "badge_unlock": "解锁",
         "remote_fail": "Windows 无法对远程画面隐藏锁屏，所以没有启动远程模式。",
         "remote_twice": "锁屏已经在运行。",
         "remote_on": "远程模式：本机键盘和鼠标已停用", "remote_unlock": "已从远程解锁",
@@ -723,6 +725,50 @@ class RemoteInputMonitor(InputMonitor):
         return 1
 
 
+class RemoteBadge:
+    """The only sign of the lock on the remote side: a small label with an Unlock button.
+
+    It is an ordinary window kept right below the lock window, so this PC's own screen never shows it.
+    Drag the label to move it out of the way."""
+
+    def __init__(self, root, lock_hwnd, on_unlock):
+        self.lock_hwnd = lock_hwnd
+        self.win = w = tk.Toplevel(root)
+        w.overrideredirect(True)
+        w.configure(bg=FIELD_LINE)
+        s = max(0.8, w.winfo_screenheight() / 1600)
+        px = lambda n: int(round(n * s))  # noqa: E731
+        box = tk.Frame(w, bg=BG)
+        box.pack(padx=1, pady=1)
+        label = tk.Label(box, text="\U0001F512  " + T("badge"), bg=BG, fg=FG, font=(TEXT_FONT, -px(24)),
+                         padx=px(16), pady=px(7), cursor="fleur")
+        label.pack(side="left")
+        self.button = tk.Label(box, text=T("badge_unlock"), bg=TRACK, fg=FG, font=(TEXT_FONT, -px(24), "bold"),
+                               padx=px(18), pady=px(7), cursor="hand2")
+        self.button.pack(side="left", fill="y")
+        self.button.bind("<Enter>", lambda e: self.button.configure(bg=FIELD_LINE))
+        self.button.bind("<Leave>", lambda e: self.button.configure(bg=TRACK))
+        self.button.bind("<ButtonRelease-1>", lambda e: on_unlock())
+        label.bind("<Button-1>", self._grab)
+        label.bind("<B1-Motion>", self._drag)
+        w.update_idletasks()
+        w.geometry(f"+{(w.winfo_screenwidth() - w.winfo_reqwidth()) // 2}+0")
+        w.update()
+        self.hwnd = _user32.GetAncestor(w.winfo_id(), 2)  # GA_ROOT
+        style = _user32.GetWindowLongPtrW(self.hwnd, -20)
+        _user32.SetWindowLongPtrW(self.hwnd, -20, style | 0x08000000 | 0x80)  # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        self.keep_below_lock()
+
+    def _grab(self, e):
+        self.offset = e.x_root - self.win.winfo_x(), e.y_root - self.win.winfo_y()
+
+    def _drag(self, e):
+        self.win.geometry(f"+{e.x_root - self.offset[0]}+{e.y_root - self.offset[1]}")
+
+    def keep_below_lock(self):
+        _user32.SetWindowPos(self.hwnd, self.lock_hwnd, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)  # NOSIZE | NOMOVE | NOACTIVATE
+
+
 def make_local_only(hwnd):
     """Show a window on this PC's screen only: screen capture skips it and clicks pass through it."""
     GWL_EXSTYLE, LWA_ALPHA, EXCLUDEFROMCAPTURE = -20, 0x2, 0x11
@@ -1265,6 +1311,7 @@ class LockScreen:
             if not make_local_only(self.hwnd):
                 w.destroy()
                 raise OSError(T("remote_fail"))
+            self.badge = RemoteBadge(root, self.hwnd, self._remote_unlock)
             if front:
                 _user32.SetForegroundWindow(front)
         self._add_log("info", T("started"))
@@ -1428,6 +1475,7 @@ class LockScreen:
             return
         if self.remote:  # stay on top without taking the focus from the remote user
             _user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)  # NOSIZE | NOMOVE | NOACTIVATE
+            self.badge.keep_below_lock()
             self.win.after(1000, self._keep_on_top)
             return
         try:
@@ -1452,8 +1500,7 @@ class LockScreen:
                         return
                     continue
                 if kind == "remote_unlock":
-                    self._add_log("info", T("remote_unlock"))
-                    self.unlock()
+                    self._remote_unlock()
                     return
                 self._add_log(kind, text)
                 if kind in self.counts:
@@ -1462,6 +1509,10 @@ class LockScreen:
         except queue.Empty:
             pass
         self.win.after(40 if self.remote else 300, self._poll_events)
+
+    def _remote_unlock(self):
+        self._add_log("info", T("remote_unlock"))
+        self.unlock()
 
     def _type(self, key):
         """A local key in remote mode, where the password box never has the focus."""
@@ -1513,6 +1564,7 @@ class LockScreen:
         self._add_log("info", T("unlocked"))
         self.inputs.stop()
         if self.remote:
+            self.badge.win.destroy()
             ctypes.windll.kernel32.CloseHandle(wt.HANDLE(self.mutex))
         snaps = []
         if self.camera:

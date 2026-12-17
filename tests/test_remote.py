@@ -76,10 +76,17 @@ class Hooks(unittest.TestCase):
 
 @unittest.skipUnless(ls.IS_WIN, "Windows only")
 class RealScreen(unittest.TestCase):
-    def test_lock(self):
+    def test_lock_and_unlock_with_password(self):
+        self.run_lock(by_badge=False)
+
+    def test_unlock_from_the_badge(self):
+        self.run_lock(by_badge=True)
+
+    def run_lock(self, by_badge):
         from PIL import ImageChops, ImageGrab
         ls.set_dpi_aware()
         ls.LOG_DIR = tempfile.mkdtemp(prefix="lockscreen-test-")
+        ls.REMOTE_MUTEX += ".test"  # works even while the real app has the screen locked
         salt = "00" * 16
         cfg = dict(ls.DEFAULT_CONFIG, remote_mode=True, pwd_salt=salt, pwd_hash=ls.hash_password(PWD, salt))
         root = tk.Tk()
@@ -103,6 +110,18 @@ class RealScreen(unittest.TestCase):
             hit = u.WindowFromPoint(ls.wt.POINT(w // 2, h // 2))
             seen["click_through"] = u.GetAncestor(hit, 2) != lock.hwnd
             seen["front_kept"] = u.GetForegroundWindow() != lock.hwnd
+            b = lock.badge
+            b.win.update()
+            bx, by = b.button.winfo_rootx() + b.button.winfo_width() // 2, b.button.winfo_rooty() + 8
+            seen["badge_in_capture"] = seen["during"].convert("RGB").getpixel((bx, by))
+            seen["badge_clickable"] = u.GetAncestor(u.WindowFromPoint(ls.wt.POINT(bx, by)), 2) == b.hwnd
+            u.GetWindow.restype = ls.wt.HWND
+            above, h = [], b.hwnd
+            while h := u.GetWindow(ls.wt.HWND(h), 3):  # GW_HWNDPREV
+                above.append(h)
+            seen["badge_below_lock"] = lock.hwnd in above
+            if os.environ.get("SHOT"):
+                seen["during"].save(os.environ["SHOT"])
             with self.assertRaises(OSError):
                 ls.LockScreen(root, cfg, None)
             for ch in "wrong":
@@ -111,6 +130,9 @@ class RealScreen(unittest.TestCase):
             root.after(700, right)
 
         def right():
+            if by_badge:
+                lock.badge.button.event_generate("<ButtonRelease-1>")
+                return
             for ch in PWD:
                 lock.events.put(("pwd", "+" + ch))
             lock.events.put(("pwd", "enter"))
@@ -130,6 +152,10 @@ class RealScreen(unittest.TestCase):
         self.assertTrue(seen["click_through"])
         self.assertTrue(seen["front_kept"])
         self.assertEqual(result.get("password"), 1)
+        button = [tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in (ls.TRACK, ls.FIELD_LINE)]  # plain, hover
+        self.assertIn(seen["badge_in_capture"], button)
+        self.assertTrue(seen["badge_clickable"])
+        self.assertTrue(seen["badge_below_lock"])
 
 
 if __name__ == "__main__":

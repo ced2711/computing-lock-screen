@@ -45,7 +45,8 @@ Turn on "Keep remote control working while locked" to use the PC remotely while 
 
 - The PC's own screen shows the lock, but screen capture skips it, so Sunshine / Moonlight show the normal desktop.
 - The PC's own keyboard and mouse do nothing except type into the password box. Remote input works as usual.
-- Unlock with the password at the PC, or press **Ctrl+Alt+F12** from the remote side.
+- The remote side shows a small **Screen locked** label at the top; click **Unlock** on it, or press **Ctrl+Alt+F12**.
+  Drag the label if it is in the way. At the PC itself, unlock with the password.
 
 Limits: needs Windows 10 2004 or newer. Touch screens are not blocked. While a program running as administrator is in
 front (Task Manager, for example), Windows does not let this app see the keyboard and mouse, so local input works there.
