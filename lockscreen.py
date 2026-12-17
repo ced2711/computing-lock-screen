@@ -41,6 +41,7 @@ UI_FONT = "Segoe UI"
 MONO_FONT = "Consolas"
 DISPLAY_FONT = TEXT_FONT = "Segoe UI"  # lock screen; Segoe UI Variable when installed (Windows 11)
 PWD_CHAR = "●" if IS_WIN else "•"
+REMOTE_MUTEX = "Local\\ced2711.ComputingLock.Remote"
 
 # ---------------------------------------------------------------- strings
 
@@ -67,6 +68,12 @@ STRINGS = {
         "cam_missing_bin": "This build has no camera support; use ComputingLock-Camera",
         "wayland": "Wayland session: shortcuts cannot be blocked and input is only seen while the\n"
                    "lock window has focus. Log in with an X11 session for full protection.",
+        "sec_remote": "Remote use", "remote": "Keep remote control working while locked",
+        "remote_hint": "This screen shows the lock and ignores its own keyboard and mouse. Moonlight and other "
+                       "remote apps see the normal desktop. Ctrl+Alt+F12 from the remote side unlocks.",
+        "remote_fail": "Windows could not hide the lock screen from remote capture, so remote mode was not started.",
+        "remote_twice": "The lock screen is already running.",
+        "remote_on": "Remote mode: local keyboard and mouse are off", "remote_unlock": "Unlocked from the remote side",
         "sec_other": "Other", "awake": "Prevent system sleep (recommended, keeps jobs running)",
         "display": "Keep display on", "beep": "Beep when activity is detected",
         "quit": "Quit", "lock": "Lock now",
@@ -119,6 +126,12 @@ STRINGS = {
         "cam_missing_bin": "此版本不含摄像头功能，请使用 ComputingLock-Camera",
         "wayland": "当前是 Wayland 会话：无法拦截系统快捷键，且只有锁屏窗口获得焦点时才能检测键鼠。\n"
                    "需要完整保护请用 X11 会话登录。",
+        "sec_remote": "远程使用", "remote": "锁屏时仍可远程操作",
+        "remote_hint": "本机只显示锁屏，键盘和鼠标无效；Moonlight 等远程软件看到的是正常桌面。"
+                       "在远程那边按 Ctrl+Alt+F12 可以解锁。",
+        "remote_fail": "Windows 无法对远程画面隐藏锁屏，所以没有启动远程模式。",
+        "remote_twice": "锁屏已经在运行。",
+        "remote_on": "远程模式：本机键盘和鼠标已停用", "remote_unlock": "已从远程解锁",
         "sec_other": "其他", "awake": "阻止系统睡眠（推荐，保证任务不中断）",
         "display": "保持屏幕常亮", "beep": "检测到活动时发出提示音",
         "quit": "退出", "lock": "立即锁屏",
@@ -182,6 +195,7 @@ DEFAULT_CONFIG = {
     "keyboard_enabled": True,
     "mouse_enabled": True,
     "block_shortcuts": True,      # block Win key / Alt+Tab / Alt+Esc / Alt+F4
+    "remote_mode": False,         # Windows: lock this screen only; remote-control software keeps working
     "keep_awake": True,
     "keep_display_on": True,
     "beep_on_alert": False,
@@ -537,7 +551,28 @@ if IS_WIN:
     _user32.CallNextHookEx.restype = LRESULT
     _user32.UnhookWindowsHookEx.argtypes = (wt.HHOOK,)
     _user32.PostThreadMessageW.argtypes = (wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM)
+    _user32.GetAncestor.argtypes = (wt.HWND, wt.UINT)
+    _user32.GetAncestor.restype = wt.HWND
+    _user32.GetWindowLongPtrW.argtypes = (wt.HWND, ctypes.c_int)
+    _user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    _user32.SetWindowLongPtrW.argtypes = (wt.HWND, ctypes.c_int, ctypes.c_ssize_t)
+    _user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    _user32.SetLayeredWindowAttributes.argtypes = (wt.HWND, wt.DWORD, ctypes.c_ubyte, wt.DWORD)
+    _user32.SetWindowDisplayAffinity.argtypes = (wt.HWND, wt.DWORD)
+    _user32.SetWindowPos.argtypes = (wt.HWND, wt.HWND) + (ctypes.c_int,) * 4 + (wt.UINT,)
+    _user32.GetForegroundWindow.restype = wt.HWND
+    _user32.SetForegroundWindow.argtypes = (wt.HWND,)
+    _user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+    _user32.GetAsyncKeyState.restype = ctypes.c_short
+    _user32.ToUnicodeEx.argtypes = (wt.UINT, wt.UINT, ctypes.c_char_p, wt.LPWSTR, ctypes.c_int, wt.UINT, wt.HKL)
+    _user32.GetKeyboardLayout.argtypes = (wt.DWORD,)
+    _user32.GetKeyboardLayout.restype = wt.HKL
+
+    class MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [("pt", wt.POINT), ("mouseData", wt.DWORD), ("flags", wt.DWORD),
+                    ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
     ctypes.windll.kernel32.GetModuleHandleW.restype = wt.HMODULE
+    ctypes.windll.kernel32.CreateMutexW.restype = wt.HANDLE
 
 
 class InputMonitor(InputReporter, threading.Thread):
@@ -602,6 +637,93 @@ class InputMonitor(InputReporter, threading.Thread):
             elif wparam == self.WM_MOUSEWHEEL:
                 self._mouse_event("scrolled")
         return _user32.CallNextHookEx(None, code, wparam, lparam)
+
+
+class RemoteInputMonitor(InputMonitor):
+    """Remote mode: swallow this PC's own keyboard and mouse, let injected input through.
+
+    Remote-control software (Sunshine, RustDesk, ...) types and clicks with SendInput, and Windows
+    marks that input as injected. Local keys are read here to fill in the password box, because the
+    lock window never takes the focus away from the app the remote user is working in."""
+
+    LLKHF_INJECTED, LLMHF_INJECTED = 0x10, 0x01
+    VK_BACK, VK_RETURN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_CAPITAL, VK_F12 = 0x08, 0x0D, 0x10, 0x11, 0x12, 0x14, 0x7B
+    SHIFTS = (0x10, 0xA0, 0xA1)
+    BUTTON_UPS = {0x0202: 0x01, 0x0205: 0x02, 0x0208: 0x04}  # WM_xBUTTONUP -> VK of that button
+
+    def __init__(self, cfg, events):
+        super().__init__(cfg, events)
+        self.shift = False
+        self.caps = bool(_user32.GetKeyState(self.VK_CAPITAL) & 1)
+        # keys and buttons already down when the lock starts: their release must still reach Windows,
+        # or it would think they are held for the whole session
+        self.held = {vk for vk in range(1, 255) if _user32.GetAsyncKeyState(vk) & 0x8000}
+
+    def run(self):
+        self.cfg = dict(self.cfg, block_shortcuts=True, mouse_enabled=True)  # both hooks are needed
+        super().run()
+
+    def _char(self, vk, scan):
+        state = bytearray(256)
+        state[self.VK_SHIFT] = 0x80 if self.shift else 0
+        state[self.VK_CAPITAL] = 1 if self.caps else 0
+        buf = ctypes.create_unicode_buffer(8)
+        n = _user32.ToUnicodeEx(vk, scan, bytes(state), buf, 8, 4, _user32.GetKeyboardLayout(0))  # 4: no side effects
+        return buf.value if n == 1 and buf.value.isprintable() else ""
+
+    def _kb_hook(self, code, wparam, lparam):
+        if code != 0:
+            return _user32.CallNextHookEx(None, code, wparam, lparam)
+        data = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+        vk, down = data.vkCode, wparam in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN)
+        if data.flags & self.LLKHF_INJECTED:
+            if (down and vk == self.VK_F12 and _user32.GetAsyncKeyState(self.VK_CONTROL) & 0x8000
+                    and _user32.GetAsyncKeyState(self.VK_MENU) & 0x8000):
+                self.events.put(("remote_unlock", ""))
+                return 1
+            return _user32.CallNextHookEx(None, code, wparam, lparam)
+        if vk in self.SHIFTS:
+            self.shift = down
+        if not down:
+            if vk in self.held:
+                self.held.discard(vk)
+                return _user32.CallNextHookEx(None, code, wparam, lparam)
+            return 1
+        if vk == self.VK_CAPITAL:
+            self.caps = not self.caps
+        elif vk == self.VK_BACK:
+            self.events.put(("pwd", "back"))
+        elif vk == self.VK_ESC:
+            self.events.put(("pwd", "clear"))
+        elif vk == self.VK_RETURN:
+            self.events.put(("pwd", "enter"))
+        else:
+            ch = self._char(vk, data.scanCode)
+            if ch:
+                self.events.put(("pwd", "+" + ch))
+        self._on_key()
+        return 1
+
+    def _ms_hook(self, code, wparam, lparam):
+        if code != 0 or ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents.flags & self.LLMHF_INJECTED:
+            return _user32.CallNextHookEx(None, code, wparam, lparam)
+        button = self.BUTTON_UPS.get(wparam)
+        if button in self.held:
+            self.held.discard(button)
+            return _user32.CallNextHookEx(None, code, wparam, lparam)
+        self._mouse_event("moved" if wparam == self.WM_MOUSEMOVE
+                          else "scrolled" if wparam == self.WM_MOUSEWHEEL else "clicked")
+        return 1
+
+
+def make_local_only(hwnd):
+    """Show a window on this PC's screen only: screen capture skips it and clicks pass through it."""
+    GWL_EXSTYLE, LWA_ALPHA, EXCLUDEFROMCAPTURE = -20, 0x2, 0x11
+    style = _user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    # WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | 0x80000 | 0x20 | 0x08000000 | 0x80)
+    _user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+    return bool(_user32.SetWindowDisplayAffinity(hwnd, EXCLUDEFROMCAPTURE))
 
 
 class TkInputMonitor(InputReporter):
@@ -889,6 +1011,10 @@ class SettingsWindow:
         if IS_WAYLAND:
             self.label(c, T("wayland"), 9, DANGER, wraplength=self.px(440)).pack(fill="x", pady=(self.px(6), 0))
 
+        if IS_WIN:
+            c = self.card(T("sec_remote"))
+            self.switch(c, T("remote"), self.v_remote, hint=T("remote_hint"))
+
         # 4. everything else, folded away
         self.expander(self.body, T("more"), self.show_more, self._toggle_more)
         if self.show_more:
@@ -945,6 +1071,7 @@ class SettingsWindow:
         self.v_kb = tk.BooleanVar(value=cfg["keyboard_enabled"])
         self.v_ms = tk.BooleanVar(value=cfg["mouse_enabled"])
         self.v_block = tk.BooleanVar(value=cfg["block_shortcuts"])
+        self.v_remote = tk.BooleanVar(value=cfg["remote_mode"])
         self.v_awake = tk.BooleanVar(value=cfg["keep_awake"])
         self.v_disp = tk.BooleanVar(value=cfg["keep_display_on"])
         self.v_beep = tk.BooleanVar(value=cfg["beep_on_alert"])
@@ -1034,7 +1161,7 @@ class SettingsWindow:
             camera_face=self.v_face.get(), save_snapshots=self.v_snap.get(),
             snapshot_retention_hours=keep,
             keyboard_enabled=self.v_kb.get(), mouse_enabled=self.v_ms.get(),
-            block_shortcuts=self.v_block.get(), keep_awake=self.v_awake.get(),
+            block_shortcuts=self.v_block.get(), remote_mode=self.v_remote.get(), keep_awake=self.v_awake.get(),
             keep_display_on=self.v_disp.get(), beep_on_alert=self.v_beep.get(),
         )
         return True
@@ -1100,6 +1227,14 @@ class LockScreen:
         self.msg_until = 0.0
         self.last_idle_reset = 0.0
         self.closed = False
+        self.remote = IS_WIN and cfg["remote_mode"]
+        front = None
+        if self.remote:
+            # from the remote side the lock is invisible, so it is easy to start it twice
+            self.mutex = ctypes.windll.kernel32.CreateMutexW(None, False, REMOTE_MUTEX)
+            if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+                raise OSError(T("remote_twice"))
+            front = _user32.GetForegroundWindow()
 
         self.win = tk.Toplevel(root)
         w = self.win
@@ -1117,12 +1252,25 @@ class LockScreen:
         w.bind("<Motion>", lambda e: w.configure(cursor="arrow"))
 
         self._build_ui()
+        if self.remote:
+            w.update()
+            self.hwnd = _user32.GetAncestor(w.winfo_id(), 2)  # GA_ROOT
+            if not make_local_only(self.hwnd):
+                w.destroy()
+                raise OSError(T("remote_fail"))
+            if front:
+                _user32.SetForegroundWindow(front)
         self._add_log("info", T("started"))
+        if self.remote:
+            self._add_log("info", T("remote_on"))
 
         if cfg["keep_awake"] or cfg["keep_display_on"]:
             set_keep_awake(cfg["keep_awake"], cfg["keep_display_on"])
 
-        self.inputs = InputMonitor(cfg, self.events) if IS_WIN else TkInputMonitor(cfg, self.events, w)
+        if IS_WIN:
+            self.inputs = (RemoteInputMonitor if self.remote else InputMonitor)(cfg, self.events)
+        else:
+            self.inputs = TkInputMonitor(cfg, self.events, w)
         self.inputs.start()
         self.camera = None
         if cfg["camera_enabled"] and HAS_CV2:
@@ -1219,7 +1367,8 @@ class LockScreen:
         self.date = c.create_text(ox + pw - sz(60), base - sz(36), text="", fill=DIM, anchor="se",
                                   font=font(TEXT_FONT, 18))
 
-        self.entry.focus_force()
+        if not self.remote:
+            self.entry.focus_force()
 
     def _status_text(self):
         parts = [T("running_for", fmt_elapsed(time.time() - self.start_time))]
@@ -1270,6 +1419,10 @@ class LockScreen:
     def _keep_on_top(self):
         if self.closed:
             return
+        if self.remote:  # stay on top without taking the focus from the remote user
+            _user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)  # NOSIZE | NOMOVE | NOACTIVATE
+            self.win.after(1000, self._keep_on_top)
+            return
         try:
             self.win.attributes("-topmost", True)
             self.win.lift()
@@ -1286,13 +1439,35 @@ class LockScreen:
         try:
             while True:
                 kind, text = self.events.get_nowait()
+                if kind == "pwd":
+                    self._type(text)
+                    if self.closed:
+                        return
+                    continue
+                if kind == "remote_unlock":
+                    self._add_log("info", T("remote_unlock"))
+                    self.unlock()
+                    return
                 self._add_log(kind, text)
                 if kind in self.counts:
                     self.counts[kind] += 1
                     self._alert()
         except queue.Empty:
             pass
-        self.win.after(300, self._poll_events)
+        self.win.after(40 if self.remote else 300, self._poll_events)
+
+    def _type(self, key):
+        """A local key in remote mode, where the password box never has the focus."""
+        pwd = self.pwd_var.get()
+        if key == "enter":
+            if pwd:
+                self.try_unlock()
+        elif key == "back":
+            self.pwd_var.set(pwd[:-1])
+        elif key == "clear":
+            self.pwd_var.set("")
+        else:
+            self.pwd_var.set(pwd + key[1:])
 
     def _alert(self):
         # state plainly that it was recorded; no live detail that turns poking into a game
@@ -1330,6 +1505,8 @@ class LockScreen:
         self.closed = True
         self._add_log("info", T("unlocked"))
         self.inputs.stop()
+        if self.remote:
+            ctypes.windll.kernel32.CloseHandle(wt.HANDLE(self.mutex))
         snaps = []
         if self.camera:
             self.camera.stop()
@@ -1412,7 +1589,11 @@ def main():
         for child in root.winfo_children():
             child.destroy()
         root.withdraw()
-        LockScreen(root, cfg, lambda summary: show_summary(root, summary))
+        try:
+            LockScreen(root, cfg, lambda summary: show_summary(root, summary))
+        except OSError as e:
+            messagebox.showerror(T("settings"), str(e))
+            root.destroy()
 
     SettingsWindow(root, cfg, on_start)
     root.mainloop()

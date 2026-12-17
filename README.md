@@ -35,8 +35,20 @@ Built on Ubuntu 22.04, so it runs on distros with glibc 2.35 or newer.
   (Windows: native low-level hooks; Linux: the lock window's own input)
 - Blocks system shortcuts (Windows: Win key, Alt+Tab, Alt+Esc, Alt+F4;
   Linux X11: all window-manager shortcuts, by grabbing keyboard and mouse like `i3lock` does)
+- Remote mode (Windows): this screen stays locked while you keep working on it through Moonlight or similar
 - Prevents system sleep / display turning off (Linux: `systemd-inhibit` plus the X screensaver reset)
 - Shows a session summary after unlocking; logs saved to `logs/`
+
+## Remote mode (Windows)
+
+Turn on "Keep remote control working while locked" to use the PC remotely while nobody can use it locally:
+
+- The PC's own screen shows the lock, but screen capture skips it, so Sunshine / Moonlight show the normal desktop.
+- The PC's own keyboard and mouse do nothing except type into the password box. Remote input works as usual.
+- Unlock with the password at the PC, or press **Ctrl+Alt+F12** from the remote side.
+
+Limits: needs Windows 10 2004 or newer. Touch screens are not blocked. While a program running as administrator is in
+front (Task Manager, for example), Windows does not let this app see the keyboard and mouse, so local input works there.
 
 ## Snapshots
 
